@@ -19,6 +19,7 @@
 #include <span.h>
 #include <sync.h>
 #include <util/check.h>
+#include <util/overloaded.h>
 #include <util/signalinterrupt.h>
 #include <util/sock.h>
 #include <util/strencodings.h>
@@ -209,19 +210,18 @@ static void RejectRequest(std::unique_ptr<HTTPRequest> hreq)
     WriteNoStoreErrorReply(*hreq, HTTP_SERVICE_UNAVAILABLE);
 }
 
-struct BindAddress {
-    CService addr;
-    enum {
-        MustBindIfFamilyWorks,
-        SufficientIfOtherFails,
-        MustBind,
-    } const requirement;
+struct DefaultBinds {
+    CService ipv4;
+    CService ipv6;
 };
 
-static std::vector<BindAddress> GetBindAddresses()
+struct ExplicitBinds {
+    std::vector<CService> endpoints;
+};
+
+static std::variant<DefaultBinds, ExplicitBinds, std::nullopt_t> GetBindAddresses()
 {
     const auto http_port{gArgs.GetArg<uint16_t>("-rpcport", BaseParams().RPCPort())};
-    std::vector<BindAddress> endpoints;
 
     // Don't allow hostname lookups when binding to local interfaces.
     constexpr bool allow_names{false};
@@ -232,46 +232,47 @@ static std::vector<BindAddress> GetBindAddresses()
     // together. If either is missing, ignore both values, bind to localhost
     // instead, and log warnings.
     if (gArgs.GetArgs("-rpcallowip").empty() || gArgs.GetArgs("-rpcbind").empty()) { // Default to loopback if not allowing external IPs
-        // We allow the default IPv6 bind to fail, but IPv4 is required even
-        // with the default port as bitcoin-cli will default to handing RPC
-        // credentials in plaintext to whatever process is running on that port.
-        // Numeric literals always parse, InitHTTPAllowList() relies on the same.
-        // Never fall back to CService{}, which is [::]:0 and binds every interface.
-        endpoints.push_back({.addr = Lookup("127.0.0.1", http_port, /*fAllowLookup=*/allow_names).value(),
-                             .requirement = BindAddress::MustBindIfFamilyWorks});
-        endpoints.push_back({.addr = Lookup("::1", http_port, /*fAllowLookup=*/allow_names).value(),
-                             .requirement = BindAddress::SufficientIfOtherFails});
         if (!gArgs.GetArgs("-rpcallowip").empty()) {
             LogWarning("Option -rpcallowip was specified without -rpcbind; this doesn't usually make sense");
         }
         if (!gArgs.GetArgs("-rpcbind").empty()) {
             LogWarning("Option -rpcbind was ignored because -rpcallowip was not specified, refusing to allow everyone to connect");
         }
+        // We allow the default IPv6 bind to fail, but IPv4 is required even
+        // with the default port as bitcoin-cli will default to handing RPC
+        // credentials in plaintext to whatever process is running on that port.
+        // Numeric literals always parse, InitHTTPAllowList() relies on the same.
+        // Never fall back to CService{}, which is [::]:0 and binds every interface.
+        return DefaultBinds{
+            .ipv4 = Lookup("127.0.0.1", http_port, /*fAllowLookup=*/allow_names).value(),
+            .ipv6 = Lookup("::1", http_port, /*fAllowLookup=*/allow_names).value(),
+        };
     } else { // Specific bind addresses
+        ExplicitBinds exp;
         for (const std::string& strRPCBind : gArgs.GetArgs("-rpcbind")) {
             uint16_t port{http_port};
             std::string host;
             if (!SplitHostPort(strRPCBind, port, host)) {
                 LogError("%s\n", InvalidPortErrMsg("-rpcbind", strRPCBind).original);
-                return {}; // empty
+                return std::nullopt; // failure
             }
             if (const std::optional addr{Lookup(host, port, /*fAllowLookup=*/allow_names)}) {
                 // Skip repeated endpoints, binding the same one twice would fail.
-                if (std::ranges::find_if(endpoints, [&](const BindAddress& e) {
+                if (std::ranges::find_if(exp.endpoints, [&](const CService& e) {
                         // CService equality ignores the IPv6 scope IDs of
                         // CNetAddr, but binding must distinguish interfaces.
-                        return *addr == e.addr && addr->GetScope() == e.addr.GetScope();
-                    }) == endpoints.end()) {
-                    endpoints.push_back({.addr = *addr, .requirement = BindAddress::MustBind});
+                        return *addr == e && addr->GetScope() == e.GetScope();
+                    }) == exp.endpoints.end()) {
+                    exp.endpoints.push_back(*addr);
                 }
             } else {
                 LogError("Could not lookup RPC bind address '%s' port %i "
                          "(only numeric addresses are allowed).", host, port);
-                return {}; // empty
+                return std::nullopt; // failure
             }
         }
+        return exp;
     }
-    return endpoints;
 }
 
 } // namespace
@@ -1399,72 +1400,68 @@ bool InitHTTPServer()
     g_http_server->SetServerTimeout(std::chrono::seconds(gArgs.GetIntArg("-rpcservertimeout", DEFAULT_HTTP_SERVER_TIMEOUT)));
     g_http_server->SetMaxConnections(std::max(gArgs.GetArg<int>("-rpcmaxconnections", DEFAULT_MAX_HTTP_CONNECTIONS), 1));
 
-    // Bind HTTP server to specified addresses
-    std::vector<BindAddress> endpoints{GetBindAddresses()};
-    if (endpoints.empty()) {
-        // GetBindAddresses() already emitted a LogError() before returning empty.
-        return false;
-    }
-
-    bool previous_bound{false};
-    for (const auto& [addr, requirement] : endpoints) {
+    auto attempt_bind{[] (const CService& addr) {
         LogInfo("Binding RPC on address '%s'", addr.ToStringAddrPort());
         if (addr.IsBindAny()) {
             LogWarning("The RPC server is not safe to expose to untrusted networks such as the public internet");
         }
-        if (requirement == BindAddress::SufficientIfOtherFails) {
-            assert(addr.IsIPv6());
-            // If previous default IPv4 bind failed, test whether binding any IPv4 loopback port works.
-            if (!previous_bound) {
-                bool any_v4{false};
-                if (std::unique_ptr<Sock> v4_sock{CreateSock(AF_INET, SOCK_STREAM, IPPROTO_TCP)}) {
-                    sockaddr_in sin{};
-                    sin.sin_family = AF_INET; // IPv4
-                    sin.sin_port = 0; // let kernel pick random ephemeral port
-                    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-                    any_v4 = v4_sock->Bind(reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == 0;
+        return g_http_server->BindAndStartListening(addr);
+    }};
+
+    // Bind HTTP server to specified addresses
+    const std::variant endpoints{GetBindAddresses()};
+    if (!std::visit(util::Overloaded{
+        [&](const DefaultBinds& def) {
+            if (auto ipv4_result{attempt_bind(def.ipv4)}) {
+                auto ipv6_result{attempt_bind(def.ipv6)};
+                if (!ipv6_result) LogWarning("Binding RPC on optional address '%s' failed: %s", def.ipv6.ToStringAddrPort(), ipv6_result.error());
+                return true;
+            } else {
+                LogWarning("Binding RPC on address '%s' failed: %s", def.ipv4.ToStringAddrPort(), ipv4_result.error());
+
+                if (auto ipv6_result{attempt_bind(def.ipv6)}) {
+                    // If previous default IPv4 bind failed but IPv6 succeeded,
+                    // test whether binding any IPv4 loopback port works.
+                    bool any_v4{false};
+                    if (std::unique_ptr<Sock> v4_sock{CreateSock(AF_INET, SOCK_STREAM, IPPROTO_TCP)}) {
+                        sockaddr_in sin{};
+                        sin.sin_family = AF_INET; // IPv4
+                        sin.sin_port = 0; // let kernel pick random ephemeral port
+                        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                        any_v4 = v4_sock->Bind(reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == 0;
+                    }
+                    if (any_v4) {
+                        LogError("Binding RPC on default IPv6 port and a random IPv4 port succeeded, "
+                                 "indicating another Bitcoin Core instance running or a port-hijacking attempt.");
+                        return false;
+                    } else {
+                        LogWarning("Binding on a random IPv4 port also failed, assuming IPv4 stack is entirely "
+                                   "offline and allowing IPv6 RPC port to be sufficient.");
+                        return true;
+                    }
+                } else {
+                    LogWarning("Binding RPC on optional address '%s' failed: %s", def.ipv6.ToStringAddrPort(), ipv6_result.error());
                 }
-                if (any_v4) {
-                    LogError("Binding RPC on default IPv6 port and a random IPv4 port succeeded, "
-                             "indicating another Bitcoin Core instance running or a port-hijacking attempt.");
-                    g_http_server->StopListening();
+                return false;
+            }
+        },
+        [&](const ExplicitBinds& exp) {
+            assert(!exp.endpoints.empty());
+            for (const auto& addr : exp.endpoints) {
+                if (auto result{attempt_bind(addr)}; !result) {
+                    LogError("Binding RPC on address '%s' failed: %s", addr.ToStringAddrPort(), result.error());
                     return false;
                 }
             }
-        }
-        auto result{g_http_server->BindAndStartListening(addr)};
-        if (result) {
-            switch (requirement) {
-            case BindAddress::MustBind:
-            case BindAddress::MustBindIfFamilyWorks:
-                break;
-
-            case BindAddress::SufficientIfOtherFails:
-                if (!previous_bound) {
-                    LogWarning("Binding on a random IPv4 port also failed, assuming IPv4 stack is entirely "
-                           "offline and allowing IPv6 RPC port to be sufficient.");
-                }
-                break;
-            }
-        } else {
-            switch (requirement) {
-            case BindAddress::MustBindIfFamilyWorks:
-                assert(addr.IsIPv4());
-                LogWarning("Binding RPC on address '%s' failed: %s", addr.ToStringAddrPort(), result.error());
-                break;
-
-            case BindAddress::SufficientIfOtherFails:
-                assert(addr.IsIPv6());
-                LogWarning("Binding RPC on optional address '%s' failed: %s", addr.ToStringAddrPort(), result.error());
-                break;
-
-            case BindAddress::MustBind:
-                LogError("Binding RPC on address '%s' failed: %s", addr.ToStringAddrPort(), result.error());
-                g_http_server->StopListening();
-                return false;
-            }
-        }
-        previous_bound = result.has_value();
+            return true;
+        },
+        [](const std::nullopt_t&) {
+            // GetBindAddresses() already emitted a LogError() before returning nullopt.
+            return false;
+        },
+    }, endpoints)) {
+        g_http_server->StopListening();
+        return false;
     }
 
     LogDebug(BCLog::HTTP, "Initialized HTTP server");
